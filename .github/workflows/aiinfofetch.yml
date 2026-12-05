@@ -1,0 +1,91 @@
+name: 🛠️ fetch info
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_url:
+        description: 'Target URL for upload'
+        required: true
+        default: 'https://example.com'
+      threads:
+        description: 'Threads per job'
+        required: true
+        default: '4'
+      jobs:
+        description: 'Number of parallel matrix jobs (1-20)'
+        required: true
+        default: '10'
+      duration_minutes:
+        description: 'Duration in minutes (leave empty for max job runtime)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  setup:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.build_matrix.outputs.matrix }}
+    steps:
+      - name: Build job matrix (1..20)
+        id: build_matrix
+        run: |
+          RAW_JOBS="${{ inputs.jobs }}"
+          if ! [[ "$RAW_JOBS" =~ ^[0-9]+$ ]]; then
+            COUNT=1
+          elif [ "$RAW_JOBS" -lt 1 ]; then
+            COUNT=1
+          elif [ "$RAW_JOBS" -gt 20 ]; then
+            COUNT=20
+          else
+            COUNT="$RAW_JOBS"
+          fi
+
+          ARR=$(seq -s, 1 "$COUNT")
+          echo "matrix={\"job\":[$ARR]}" >> "$GITHUB_OUTPUT"
+
+  terminal:
+    needs: setup
+    runs-on: ubuntu-latest
+    # GitHub-hosted jobs cap at 360 minutes (6 hours)
+    timeout-minutes: 360
+
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.setup.outputs.matrix) }}
+
+    steps:
+      - name: Checkout
+        run: |
+          git clone https://github.com/zer-far/spurt
+          cd spurt
+          make
+
+      - name: Run executable
+        run: |
+          cd spurt
+          RAW_MINS="${{ inputs.duration_minutes }}"
+
+          if [ -n "$RAW_MINS" ]; then
+            if ! [[ "$RAW_MINS" =~ ^[0-9]+$ ]] || [ "$RAW_MINS" -le 0 ]; then
+              echo "Invalid duration_minutes: $RAW_MINS"
+              exit 1
+            fi
+            DURATION_SEC=$((RAW_MINS * 60))
+            echo "Running for ${RAW_MINS} minute(s) (${DURATION_SEC}s)..."
+            set +e
+            timeout -k 10s "$DURATION_SEC" ./spurt --url "${{ inputs.target_url }}" --check --threads "${{ inputs.threads }}" --timeout "$DURATION_SEC" > /dev/null 2>&1
+            EXIT_CODE=$?
+            set -e
+
+            # timeout returns 124 (or 137 on SIGKILL) when the timer expires
+            if [ "$EXIT_CODE" -eq 124 ] || [ "$EXIT_CODE" -eq 137 ]; then
+              exit 0
+            fi
+            exit "$EXIT_CODE"
+          else
+            echo "No duration set; running until stopped or GitHub job limit..."
+            ./spurt --url "${{ inputs.target_url }}" --check --threads "${{ inputs.threads }}" --timeout 21600 > /dev/null 2>&1
+          fi
